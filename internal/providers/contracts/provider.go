@@ -54,6 +54,8 @@ type CreateRequest struct {
 	Placement *Placement
 	// Tags are applied to the VM
 	Tags []string
+	// PCIPassthrough specifies PCI devices to passthrough to the VM
+	PCIPassthrough []PCIPassthroughDevice
 }
 
 // CreateResponse contains the result of a create operation

@@ -187,7 +187,7 @@ func (p *Provider) createVMWithCloudInit(ctx context.Context, req contracts.Crea
 	}
 
 	// Generate domain XML with proper disk and cloud-init ISO
-	domainXML, err := p.generateDomainXMLWithStorage(req, diskPath, cloudInitISOPath)
+	domainXML, err := p.generateDomainXMLWithStorage(ctx, req, diskPath, cloudInitISOPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate domain XML: %w", err)
 	}
@@ -1136,7 +1136,7 @@ func (p *Provider) generateNetworkInterfacesXML(networks []contracts.NetworkAtta
 }
 
 // generateDomainXMLWithStorage creates libvirt domain XML with proper storage configuration
-func (p *Provider) generateDomainXMLWithStorage(req contracts.CreateRequest, diskPath, cloudInitISOPath string) (string, error) {
+func (p *Provider) generateDomainXMLWithStorage(ctx context.Context, req contracts.CreateRequest, diskPath, cloudInitISOPath string) (string, error) {
 	// Extract specifications from request
 	cpuCount := int32(1)    // default
 	memoryMB := int64(1024) // default 1GB
@@ -1166,20 +1166,47 @@ func (p *Provider) generateDomainXMLWithStorage(req contracts.CreateRequest, dis
 		tpmEnabled = req.Class.SecurityProfile.TPMEnabled
 	}
 
+	// Determine machine type (q35 required for PCIe features, secure boot, and passthrough)
+	machineType := "pc"
+	if req.Class.PCIeTopology != nil && req.Class.PCIeTopology.MachineType != "" {
+		machineType = req.Class.PCIeTopology.MachineType
+	}
+	// Force q35 for secure boot or PCI passthrough
+	if secureBoot || len(req.PCIPassthrough) > 0 {
+		machineType = "q35"
+	}
+
 	// Generate UUID for the domain
 	uuid := p.generateUUID()
+
+	// Determine disk bus based on machine type
+	diskBus := "virtio"
+	diskSlot := "0x07"
+	if machineType == "q35" {
+		diskSlot = "0x04" // Different slot for q35
+	}
 
 	// Build disk devices XML
 	diskDevicesXML := fmt.Sprintf(`    <disk type='file' device='disk'>
       <driver name='qemu' type='qcow2'/>
       <source file='%s'/>
-      <target dev='vda' bus='virtio'/>
-      <address type='pci' domain='0x0000' bus='0x00' slot='0x07' function='0x0'/>
-    </disk>`, diskPath)
+      <target dev='vda' bus='%s'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='%s' function='0x0'/>
+    </disk>`, diskPath, diskBus, diskSlot)
 
 	// Add cloud-init ISO if available
 	if cloudInitISOPath != "" {
-		diskDevicesXML += fmt.Sprintf(`
+		if machineType == "q35" {
+			// q35 uses SATA instead of IDE
+			diskDevicesXML += fmt.Sprintf(`
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='%s'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+    </disk>`, cloudInitISOPath)
+		} else {
+			diskDevicesXML += fmt.Sprintf(`
     <disk type='file' device='cdrom'>
       <driver name='qemu' type='raw'/>
       <source file='%s'/>
@@ -1187,6 +1214,7 @@ func (p *Provider) generateDomainXMLWithStorage(req contracts.CreateRequest, dis
       <readonly/>
       <address type='drive' controller='0' bus='0' target='0' unit='0'/>
     </disk>`, cloudInitISOPath)
+		}
 	}
 
 	// Build features XML based on configuration
@@ -1205,27 +1233,14 @@ func (p *Provider) generateDomainXMLWithStorage(req contracts.CreateRequest, dis
     <iommu model='intel'/>` // or 'amd' for AMD systems
 	}
 
-	// Build CPU configuration with nested virtualization support
-	cpuXML := `<cpu mode='host-model' check='partial'>`
-	if nestedVirtualization {
-		cpuXML += `
-    <feature policy='require' name='vmx'/> <!-- Intel VT-x -->
-    <feature policy='require' name='svm'/> <!-- AMD-V -->`
-	}
-	cpuXML += `</cpu>`
+	// Build CPU configuration with topology and NUMA support
+	cpuXML := p.generateCPUXML(req.Class.CPUTopology, req.Class.NUMATopology, nestedVirtualization)
 
-	// Build OS configuration with secure boot if needed
-	osXML := `    <type arch='x86_64' machine='pc'>hvm</type>
-    <boot dev='hd'/>
-    <boot dev='cdrom'/>`
+	// Build CPU tuning XML
+	cpuTuneXML := p.generateCPUTuneXML(ctx, req.Class.CPUTune, req.Class.NUMATopology)
 
-	if secureBoot {
-		osXML = `    <type arch='x86_64' machine='q35'>hvm</type>
-    <loader readonly='yes' type='pflash' secure='yes'>/usr/share/OVMF/OVMF_CODE_4M.secboot.fd</loader>
-    <nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd'/>
-    <boot dev='hd'/>
-    <boot dev='cdrom'/>`
-	}
+	// Build OS configuration with secure boot and machine type
+	osXML := p.generateOSXML(machineType, secureBoot)
 
 	// Build devices XML with TPM if needed
 	devicesXML := fmt.Sprintf(`    <emulator>/usr/bin/qemu-system-x86_64</emulator>
@@ -1241,12 +1256,669 @@ func (p *Provider) generateDomainXMLWithStorage(req contracts.CreateRequest, dis
 	// Generate network interfaces based on request
 	networkInterfacesXML := p.generateNetworkInterfacesXML(req.Networks)
 
-	domainXML := fmt.Sprintf(`<domain type='qemu'>
+	// Generate PCIe controllers based on topology
+	pcieControllersXML := p.generatePCIeControllersXML(machineType, req.Class.PCIeTopology)
+
+	// Generate PCI passthrough devices
+	pciPassthroughXML := p.generatePCIPassthroughXML(req.PCIPassthrough, req.Class.PCIeTopology)
+
+	// Build complete domain XML
+	var domainXML string
+	if machineType == "q35" {
+		domainXML = p.generateQ35DomainXML(req.Name, uuid, memoryMB, cpuCount, osXML, featuresXML,
+			cpuXML, cpuTuneXML, devicesXML, networkInterfacesXML, pcieControllersXML, pciPassthroughXML)
+	} else {
+		domainXML = p.generatePCDomainXML(req.Name, uuid, memoryMB, cpuCount, osXML, featuresXML,
+			cpuXML, cpuTuneXML, devicesXML, networkInterfacesXML, pcieControllersXML, pciPassthroughXML)
+	}
+
+	return domainXML, nil
+}
+
+// generateCPUXML creates the CPU configuration XML with topology and NUMA
+func (p *Provider) generateCPUXML(topology *contracts.CPUTopology, numa *contracts.NUMATopology, nestedVirt bool) string {
+	cpuXML := `<cpu mode='host-passthrough' check='none'>`
+
+	// Add CPU topology if specified
+	if topology != nil {
+		sockets := int32(1)
+		dies := int32(1)
+		cores := int32(1)
+		threads := int32(1)
+
+		if topology.Sockets != nil {
+			sockets = *topology.Sockets
+		}
+		if topology.Dies != nil {
+			dies = *topology.Dies
+		}
+		if topology.Cores != nil {
+			cores = *topology.Cores
+		}
+		if topology.Threads != nil {
+			threads = *topology.Threads
+		}
+
+		cpuXML += fmt.Sprintf(`
+    <topology sockets='%d' dies='%d' cores='%d' threads='%d'/>`, sockets, dies, cores, threads)
+	}
+
+	// Add NUMA topology if specified
+	if numa != nil && len(numa.Cells) > 0 {
+		cpuXML += `
+    <numa>`
+		for _, cell := range numa.Cells {
+			// Convert MiB to KiB for libvirt
+			memoryKiB := cell.MemoryMiB * 1024
+			cpuXML += fmt.Sprintf(`
+      <cell id='%d' cpus='%s' memory='%d' unit='KiB'/>`, cell.ID, cell.CPUs, memoryKiB)
+		}
+		cpuXML += `
+    </numa>`
+	}
+
+	// Add nested virtualization features
+	if nestedVirt {
+		cpuXML += `
+    <feature policy='require' name='vmx'/>
+    <feature policy='require' name='svm'/>`
+	}
+
+	cpuXML += `
+  </cpu>`
+	return cpuXML
+}
+
+// HostNUMATopology represents the host's NUMA topology
+type HostNUMATopology struct {
+	// Nodes maps NUMA node ID to the list of CPU IDs in that node
+	Nodes map[int][]int
+	// TotalCPUs is the total number of CPUs on the host
+	TotalCPUs int
+}
+
+// getHostNUMATopology queries the hypervisor for its NUMA topology via virsh capabilities
+func (p *Provider) getHostNUMATopology(ctx context.Context) (*HostNUMATopology, error) {
+	result, err := p.virshProvider.runVirshCommand(ctx, "capabilities")
+	if err != nil {
+		return nil, fmt.Errorf("failed to get host capabilities: %w", err)
+	}
+
+	topology := &HostNUMATopology{
+		Nodes: make(map[int][]int),
+	}
+
+	// Parse the XML to extract NUMA topology
+	// Looking for: <cell id='N'>...<cpu id='M'/>...</cell>
+	lines := strings.Split(result.Stdout, "\n")
+	var currentCell int = -1
+	inTopology := false
+
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+
+		// Track when we're in the topology section
+		if strings.Contains(line, "<topology>") {
+			inTopology = true
+			continue
+		}
+		if strings.Contains(line, "</topology>") {
+			inTopology = false
+			continue
+		}
+
+		if !inTopology {
+			continue
+		}
+
+		// Parse cell ID: <cell id='0'>
+		if strings.HasPrefix(line, "<cell ") && strings.Contains(line, "id=") {
+			cellID := p.extractXMLAttr(line, "id")
+			if cellID != "" {
+				if id, err := strconv.Atoi(cellID); err == nil {
+					currentCell = id
+					topology.Nodes[currentCell] = []int{}
+				}
+			}
+			continue
+		}
+
+		// Parse CPU ID: <cpu id='0' socket_id='0' .../>
+		if currentCell >= 0 && strings.HasPrefix(line, "<cpu ") && strings.Contains(line, "id=") {
+			cpuID := p.extractXMLAttr(line, "id")
+			if cpuID != "" {
+				if id, err := strconv.Atoi(cpuID); err == nil {
+					topology.Nodes[currentCell] = append(topology.Nodes[currentCell], id)
+					topology.TotalCPUs++
+				}
+			}
+		}
+
+		// End of cell
+		if strings.HasPrefix(line, "</cell>") {
+			currentCell = -1
+		}
+	}
+
+	if len(topology.Nodes) == 0 {
+		return nil, fmt.Errorf("no NUMA topology found in host capabilities")
+	}
+
+	log.Printf("INFO Host NUMA topology discovered: %d nodes, %d total CPUs", len(topology.Nodes), topology.TotalCPUs)
+	for nodeID, cpus := range topology.Nodes {
+		log.Printf("INFO   NUMA node %d: CPUs %v", nodeID, cpus)
+	}
+
+	return topology, nil
+}
+
+// extractXMLAttr extracts an attribute value from a simple XML tag
+func (p *Provider) extractXMLAttr(line, attr string) string {
+	// Look for attr='value' or attr="value"
+	patterns := []string{
+		attr + "='",
+		attr + "=\"",
+	}
+
+	for _, pattern := range patterns {
+		if idx := strings.Index(line, pattern); idx != -1 {
+			start := idx + len(pattern)
+			end := strings.IndexAny(line[start:], "'\"")
+			if end != -1 {
+				return line[start : start+end]
+			}
+		}
+	}
+	return ""
+}
+
+// generateCPUTuneXML creates the CPU tuning XML for vCPU pinning
+func (p *Provider) generateCPUTuneXML(ctx context.Context, cpuTune *contracts.CPUTune, numa *contracts.NUMATopology) string {
+	if cpuTune == nil {
+		return ""
+	}
+
+	var pins []string
+
+	// Handle explicit VCPUPins (takes precedence)
+	if len(cpuTune.VCPUPins) > 0 {
+		for _, pin := range cpuTune.VCPUPins {
+			pins = append(pins, fmt.Sprintf(`    <vcpupin vcpu='%d' cpuset='%s'/>`, pin.VCPU, pin.CPUSet))
+		}
+	} else if cpuTune.AutoPin && numa != nil && len(numa.Cells) > 0 && len(cpuTune.HostNUMANodes) > 0 {
+		// Query host NUMA topology for auto-pin
+		hostTopology, err := p.getHostNUMATopology(ctx)
+		if err != nil {
+			log.Printf("WARN Failed to get host NUMA topology for auto-pin: %v", err)
+			log.Printf("WARN Falling back to 1:1 vCPU mapping")
+			pins = p.generateAutoPinsFallback(numa, cpuTune.HostNUMANodes)
+		} else {
+			// Auto-generate pins using actual host topology
+			pins = p.generateAutoPins(numa, cpuTune.HostNUMANodes, hostTopology)
+		}
+	}
+
+	// If no pins, return empty
+	if len(pins) == 0 && cpuTune.EmulatorPin == "" && len(cpuTune.IOThreadPins) == 0 {
+		return ""
+	}
+
+	cpuTuneXML := `  <cputune>
+`
+
+	// Add vCPU pins
+	for _, pin := range pins {
+		cpuTuneXML += pin + "\n"
+	}
+
+	// Add emulator pin
+	if cpuTune.EmulatorPin != "" {
+		cpuTuneXML += fmt.Sprintf(`    <emulatorpin cpuset='%s'/>
+`, cpuTune.EmulatorPin)
+	}
+
+	// Add I/O thread pins
+	for _, ioPin := range cpuTune.IOThreadPins {
+		cpuTuneXML += fmt.Sprintf(`    <iothreadpin iothread='%d' cpuset='%s'/>
+`, ioPin.IOThread, ioPin.CPUSet)
+	}
+
+	cpuTuneXML += `  </cputune>`
+	return cpuTuneXML
+}
+
+// generateAutoPins generates vCPU pins from NUMA topology using actual host topology
+func (p *Provider) generateAutoPins(numa *contracts.NUMATopology, hostNUMANodes map[string]int32, hostTopology *HostNUMATopology) []string {
+	var pins []string
+
+	for _, cell := range numa.Cells {
+		cellIDStr := fmt.Sprintf("%d", cell.ID)
+		hostNodeID, ok := hostNUMANodes[cellIDStr]
+		if !ok {
+			log.Printf("WARN No host NUMA node mapping for VM NUMA cell %d, skipping", cell.ID)
+			continue
+		}
+
+		// Get host CPUs for this NUMA node
+		hostCPUs, ok := hostTopology.Nodes[int(hostNodeID)]
+		if !ok {
+			log.Printf("WARN Host NUMA node %d not found in topology, skipping", hostNodeID)
+			continue
+		}
+
+		// Parse the vCPU list for this VM NUMA cell (e.g., "0-15" or "0,2,4,6")
+		vcpuList := p.parseCPUList(cell.CPUs)
+
+		if len(vcpuList) > len(hostCPUs) {
+			log.Printf("WARN VM NUMA cell %d has %d vCPUs but host NUMA node %d only has %d CPUs",
+				cell.ID, len(vcpuList), hostNodeID, len(hostCPUs))
+		}
+
+		// Pin each vCPU to a corresponding host CPU in the target NUMA node
+		for i, vcpu := range vcpuList {
+			if i >= len(hostCPUs) {
+				// More vCPUs than host CPUs - wrap around
+				hostCPU := hostCPUs[i%len(hostCPUs)]
+				log.Printf("WARN vCPU %d wrapping to host CPU %d (oversubscribed)", vcpu, hostCPU)
+				pins = append(pins, fmt.Sprintf(`    <vcpupin vcpu='%d' cpuset='%d'/>`, vcpu, hostCPU))
+			} else {
+				// Direct 1:1 mapping within the NUMA node
+				hostCPU := hostCPUs[i]
+				pins = append(pins, fmt.Sprintf(`    <vcpupin vcpu='%d' cpuset='%d'/>`, vcpu, hostCPU))
+			}
+		}
+
+		log.Printf("INFO Auto-pinned VM NUMA cell %d (%d vCPUs) to host NUMA node %d", cell.ID, len(vcpuList), hostNodeID)
+	}
+
+	return pins
+}
+
+// generateAutoPinsFallback generates vCPU pins without host topology (1:1 mapping)
+func (p *Provider) generateAutoPinsFallback(numa *contracts.NUMATopology, hostNUMANodes map[string]int32) []string {
+	var pins []string
+
+	for _, cell := range numa.Cells {
+		cellIDStr := fmt.Sprintf("%d", cell.ID)
+		_, ok := hostNUMANodes[cellIDStr]
+		if !ok {
+			continue
+		}
+
+		// Parse the CPU list (e.g., "0-15" or "0,2,4,6")
+		cpuList := p.parseCPUList(cell.CPUs)
+
+		// Simple 1:1 mapping - assumes vCPU N maps to host CPU N
+		for _, vcpu := range cpuList {
+			pins = append(pins, fmt.Sprintf(`    <vcpupin vcpu='%d' cpuset='%d'/>`, vcpu, vcpu))
+		}
+	}
+
+	return pins
+}
+
+// parseCPUList parses CPU specifications like "0-15" or "0,2,4,6"
+func (p *Provider) parseCPUList(cpuSpec string) []int {
+	var cpus []int
+
+	// Handle comma-separated values
+	parts := strings.Split(cpuSpec, ",")
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if strings.Contains(part, "-") {
+			// Handle range
+			rangeParts := strings.Split(part, "-")
+			if len(rangeParts) == 2 {
+				start, err1 := strconv.Atoi(rangeParts[0])
+				end, err2 := strconv.Atoi(rangeParts[1])
+				if err1 == nil && err2 == nil {
+					for i := start; i <= end; i++ {
+						cpus = append(cpus, i)
+					}
+				}
+			}
+		} else {
+			// Single CPU
+			if cpu, err := strconv.Atoi(part); err == nil {
+				cpus = append(cpus, cpu)
+			}
+		}
+	}
+
+	return cpus
+}
+
+// generateOSXML creates the OS configuration XML
+func (p *Provider) generateOSXML(machineType string, secureBoot bool) string {
+	if secureBoot {
+		return `    <type arch='x86_64' machine='q35'>hvm</type>
+    <loader readonly='yes' type='pflash' secure='yes'>/usr/share/OVMF/OVMF_CODE_4M.secboot.fd</loader>
+    <nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd'/>
+    <boot dev='hd'/>
+    <boot dev='cdrom'/>`
+	}
+
+	return fmt.Sprintf(`    <type arch='x86_64' machine='%s'>hvm</type>
+    <boot dev='hd'/>
+    <boot dev='cdrom'/>`, machineType)
+}
+
+// generatePCIeControllersXML creates PCIe controller XML for advanced topology
+func (p *Provider) generatePCIeControllersXML(machineType string, pcieTopology *contracts.PCIeTopology) string {
+	if pcieTopology == nil || machineType != "q35" {
+		return ""
+	}
+
+	var controllersXML string
+	controllerIndex := 10 // Start after standard controllers
+
+	// Track bus assignments for reference resolution
+	busIndexMap := make(map[string]int)
+
+	// Generate expander buses for NUMA-aware topology
+	for _, expander := range pcieTopology.ExpanderBuses {
+		controllersXML += fmt.Sprintf(`
+    <controller type='pci' index='%d' model='pcie-expander-bus'>
+      <model name='pxb-pcie'/>
+      <target busNr='%d'>
+        <node>%d</node>
+      </target>
+    </controller>`, controllerIndex, expander.Bus, expander.NUMANode)
+
+		busIndexMap[expander.ID] = controllerIndex
+		controllerIndex++
+	}
+
+	// Generate root ports
+	for _, rootPort := range pcieTopology.RootPorts {
+		// Resolve parent bus
+		parentBus := "0" // Default to root complex
+		if rootPort.Bus != "" && rootPort.Bus != "pcie.0" {
+			if idx, ok := busIndexMap[rootPort.Bus]; ok {
+				parentBus = fmt.Sprintf("%d", idx)
+			}
+		}
+
+		chassisAttr := ""
+		if rootPort.Chassis != nil {
+			chassisAttr = fmt.Sprintf(" chassis='%d'", *rootPort.Chassis)
+		}
+
+		multifunctionAttr := ""
+		if rootPort.Multifunction {
+			multifunctionAttr = " multifunction='on'"
+		}
+
+		controllersXML += fmt.Sprintf(`
+    <controller type='pci' index='%d' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target%s port='0x%x'/>
+      <address type='pci' domain='0x0000' bus='0x%s' slot='0x%02x' function='0x0'%s/>
+    </controller>`, controllerIndex, chassisAttr, rootPort.Slot, parentBus, rootPort.Slot, multifunctionAttr)
+
+		busIndexMap[rootPort.ID] = controllerIndex
+		controllerIndex++
+	}
+
+	// Generate PCIe switches
+	for _, pciSwitch := range pcieTopology.Switches {
+		// Upstream port
+		upstreamParentBus := "0"
+		if pciSwitch.UpstreamPort.Bus != "" {
+			if idx, ok := busIndexMap[pciSwitch.UpstreamPort.Bus]; ok {
+				upstreamParentBus = fmt.Sprintf("%d", idx)
+			}
+		}
+
+		upstreamFunction := int32(0)
+		if pciSwitch.UpstreamPort.Function != nil {
+			upstreamFunction = *pciSwitch.UpstreamPort.Function
+		}
+
+		controllersXML += fmt.Sprintf(`
+    <controller type='pci' index='%d' model='pcie-switch-upstream-port'>
+      <address type='pci' domain='0x0000' bus='0x%s' slot='0x%02x' function='0x%x'/>
+    </controller>`, controllerIndex, upstreamParentBus, pciSwitch.UpstreamPort.Slot, upstreamFunction)
+
+		upstreamIndex := controllerIndex
+		busIndexMap[pciSwitch.ID+"-upstream"] = controllerIndex
+		controllerIndex++
+
+		// Downstream ports
+		for i, downPort := range pciSwitch.DownstreamPorts {
+			downFunction := int32(0)
+			if downPort.Function != nil {
+				downFunction = *downPort.Function
+			}
+
+			controllersXML += fmt.Sprintf(`
+    <controller type='pci' index='%d' model='pcie-switch-downstream-port'>
+      <address type='pci' domain='0x0000' bus='0x%02x' slot='0x%02x' function='0x%x'/>
+    </controller>`, controllerIndex, upstreamIndex, downPort.Slot, downFunction)
+
+			busIndexMap[fmt.Sprintf("%s-down%d", pciSwitch.ID, i)] = controllerIndex
+			controllerIndex++
+		}
+	}
+
+	return controllersXML
+}
+
+// generatePCIPassthroughXML creates PCI passthrough device XML
+func (p *Provider) generatePCIPassthroughXML(devices []contracts.PCIPassthroughDevice, pcieTopology *contracts.PCIeTopology) string {
+	if len(devices) == 0 {
+		return ""
+	}
+
+	var passthroughXML string
+
+	// Build bus index map from topology for address resolution
+	busIndexMap := make(map[string]int)
+	if pcieTopology != nil {
+		idx := 10
+		for _, exp := range pcieTopology.ExpanderBuses {
+			busIndexMap[exp.ID] = idx
+			idx++
+		}
+		for _, rp := range pcieTopology.RootPorts {
+			busIndexMap[rp.ID] = idx
+			idx++
+		}
+	}
+
+	for _, device := range devices {
+		driver := device.Driver
+		if driver == "" {
+			driver = "vfio"
+		}
+
+		// Source address (host PCI device)
+		domain := device.Source.Domain
+		if domain == "" {
+			domain = "0x0000"
+		}
+
+		passthroughXML += fmt.Sprintf(`
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <driver name='%s'/>
+      <source>
+        <address domain='%s' bus='%s' slot='%s' function='%s'/>
+      </source>`, driver, domain, device.Source.Bus, device.Source.Slot, device.Source.Function)
+
+		// Placement address (where to attach in VM)
+		if device.Placement != nil {
+			targetBus := "0x00"
+			if device.Placement.Bus != "" {
+				if idx, ok := busIndexMap[device.Placement.Bus]; ok {
+					targetBus = fmt.Sprintf("0x%02x", idx)
+				}
+			}
+
+			slot := int32(0)
+			if device.Placement.Slot != nil {
+				slot = *device.Placement.Slot
+			}
+
+			function := int32(0)
+			if device.Placement.Function != nil {
+				function = *device.Placement.Function
+			}
+
+			passthroughXML += fmt.Sprintf(`
+      <address type='pci' domain='0x0000' bus='%s' slot='0x%02x' function='0x%x'/>`, targetBus, slot, function)
+		}
+
+		// ROM configuration
+		if device.ROM != nil {
+			romEnabled := true
+			if device.ROM.Enabled != nil {
+				romEnabled = *device.ROM.Enabled
+			}
+
+			if device.ROM.File != "" {
+				passthroughXML += fmt.Sprintf(`
+      <rom file='%s'/>`, device.ROM.File)
+			} else if !romEnabled {
+				passthroughXML += `
+      <rom bar='off'/>`
+			}
+		}
+
+		passthroughXML += `
+    </hostdev>`
+	}
+
+	return passthroughXML
+}
+
+// generateQ35DomainXML creates domain XML for q35 machine type
+func (p *Provider) generateQ35DomainXML(name, uuid string, memoryMB int64, cpuCount int32,
+	osXML, featuresXML, cpuXML, cpuTuneXML, devicesXML, networkInterfacesXML, pcieControllersXML, pciPassthroughXML string) string {
+
+	// Build cputune section
+	cpuTuneSection := ""
+	if cpuTuneXML != "" {
+		cpuTuneSection = "\n" + cpuTuneXML
+	}
+
+	return fmt.Sprintf(`<domain type='kvm'>
   <name>%s</name>
   <uuid>%s</uuid>
   <memory unit='MiB'>%d</memory>
   <currentMemory unit='MiB'>%d</currentMemory>
-  <vcpu placement='static'>%d</vcpu>
+  <vcpu placement='static'>%d</vcpu>%s
+  <os>
+%s
+  </os>
+  <features>
+%s
+  </features>
+  %s
+  <clock offset='utc'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+%s
+    <controller type='usb' index='0' model='qemu-xhci'>
+      <address type='pci' domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+    </controller>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='1' port='0x10'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x0' multifunction='on'/>
+    </controller>
+    <controller type='pci' index='2' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='2' port='0x11'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+    </controller>
+    <controller type='pci' index='3' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='3' port='0x12'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+    </controller>
+    <controller type='pci' index='4' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='4' port='0x13'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x3'/>
+    </controller>
+    <controller type='sata' index='0'>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x1f' function='0x2'/>
+    </controller>
+    <controller type='virtio-serial' index='0'>
+      <address type='pci' domain='0x0000' bus='0x03' slot='0x00' function='0x0'/>
+    </controller>%s
+%s
+%s
+    <serial type='pty'>
+      <target type='isa-serial' port='0'>
+        <model name='isa-serial'/>
+      </target>
+    </serial>
+    <console type='pty'>
+      <target type='serial' port='0'/>
+    </console>
+    <channel type='unix'>
+      <target type='virtio' name='org.qemu.guest_agent.0'/>
+      <address type='virtio-serial' controller='0' bus='0' port='1'/>
+    </channel>
+    <input type='tablet' bus='usb'>
+      <address type='usb' bus='0' port='1'/>
+    </input>
+    <input type='mouse' bus='ps2'/>
+    <input type='keyboard' bus='ps2'/>
+    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'>
+      <listen type='address' address='127.0.0.1'/>
+    </graphics>
+    <sound model='ich9'>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x1b' function='0x0'/>
+    </sound>
+    <video>
+      <model type='qxl' ram='65536' vram='65536' vgamem='16384' heads='1' primary='yes'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+    </video>
+    <memballoon model='virtio'>
+      <address type='pci' domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+    </memballoon>
+  </devices>
+</domain>`,
+		name,
+		uuid,
+		memoryMB,
+		memoryMB,
+		cpuCount,
+		cpuTuneSection,
+		osXML,
+		featuresXML,
+		cpuXML,
+		devicesXML,
+		pcieControllersXML,
+		networkInterfacesXML,
+		pciPassthroughXML)
+}
+
+// generatePCDomainXML creates domain XML for standard PC machine type
+func (p *Provider) generatePCDomainXML(name, uuid string, memoryMB int64, cpuCount int32,
+	osXML, featuresXML, cpuXML, cpuTuneXML, devicesXML, networkInterfacesXML, pcieControllersXML, pciPassthroughXML string) string {
+
+	// Build cputune section
+	cpuTuneSection := ""
+	if cpuTuneXML != "" {
+		cpuTuneSection = "\n" + cpuTuneXML
+	}
+
+	return fmt.Sprintf(`<domain type='kvm'>
+  <name>%s</name>
+  <uuid>%s</uuid>
+  <memory unit='MiB'>%d</memory>
+  <currentMemory unit='MiB'>%d</currentMemory>
+  <vcpu placement='static'>%d</vcpu>%s
   <os>
 %s
   </os>
@@ -1285,7 +1957,8 @@ func (p *Provider) generateDomainXMLWithStorage(req contracts.CreateRequest, dis
     </controller>
     <controller type='virtio-serial' index='0'>
       <address type='pci' domain='0x0000' bus='0x00' slot='0x06' function='0x0'/>
-    </controller>
+    </controller>%s
+%s
 %s
     <serial type='pty'>
       <target type='isa-serial' port='0'>
@@ -1319,18 +1992,19 @@ func (p *Provider) generateDomainXMLWithStorage(req contracts.CreateRequest, dis
     </memballoon>
   </devices>
 </domain>`,
-		req.Name,
+		name,
 		uuid,
 		memoryMB,
 		memoryMB,
 		cpuCount,
+		cpuTuneSection,
 		osXML,
 		featuresXML,
 		cpuXML,
 		devicesXML,
-		networkInterfacesXML)
-
-	return domainXML, nil
+		pcieControllersXML,
+		networkInterfacesXML,
+		pciPassthroughXML)
 }
 
 // generateUUID creates a simple UUID for the domain

@@ -63,6 +63,107 @@ spec:
                 maximum: 128
                 minimum: 1
                 type: integer
+              cpuTopology:
+                description: CPUTopology defines explicit CPU topology (sockets, dies,
+                  cores, threads)
+                properties:
+                  cores:
+                    description: Cores specifies the number of cores per die
+                    format: int32
+                    maximum: 128
+                    minimum: 1
+                    type: integer
+                  dies:
+                    description: Dies specifies the number of dies per socket
+                    format: int32
+                    maximum: 4
+                    minimum: 1
+                    type: integer
+                  sockets:
+                    description: Sockets specifies the number of CPU sockets
+                    format: int32
+                    maximum: 16
+                    minimum: 1
+                    type: integer
+                  threads:
+                    description: Threads specifies the number of threads per core
+                      (hyperthreading)
+                    format: int32
+                    maximum: 2
+                    minimum: 1
+                    type: integer
+                type: object
+              cpuTune:
+                description: CPUTune defines vCPU pinning and emulator thread placement
+                properties:
+                  autoPin:
+                    description: |-
+                      AutoPin auto-generates vCPU pins from NUMA topology
+                      When true, vCPUs in each NUMA cell are pinned to matching host CPUs
+                    type: boolean
+                  emulatorPin:
+                    description: |-
+                      EmulatorPin pins emulator threads to specific host CPUs
+                      Format: "32-35" or "32,33,34,35"
+                    type: string
+                  hostNUMANodes:
+                    additionalProperties:
+                      format: int32
+                      type: integer
+                    description: |-
+                      HostNUMANodes maps VM NUMA cells to host NUMA nodes (for AutoPin)
+                      Format: map[vmCellID]hostNodeID, e.g., {"0": 0, "1": 1}
+                    type: object
+                  ioThreadPins:
+                    description: IOThreadPins pins I/O threads to specific host CPUs
+                    items:
+                      description: IOThreadPin defines the pinning of an I/O thread
+                        to host CPUs
+                      properties:
+                        cpuSet:
+                          description: CPUSet specifies the host CPUs this I/O thread
+                            can run on
+                          pattern: ^[0-9]+([-,][0-9]+)*$
+                          type: string
+                        iothread:
+                          description: IOThread is the I/O thread number (1-based)
+                          format: int32
+                          maximum: 16
+                          minimum: 1
+                          type: integer
+                      required:
+                      - cpuSet
+                      - iothread
+                      type: object
+                    maxItems: 16
+                    type: array
+                  vcpuPins:
+                    description: |-
+                      VCPUPins specifies explicit vCPU to host CPU pinning
+                      Takes precedence over AutoPin if both are specified
+                    items:
+                      description: VCPUPin defines the pinning of a single vCPU to
+                        host CPUs
+                      properties:
+                        cpuSet:
+                          description: |-
+                            CPUSet specifies the host CPUs this vCPU can run on
+                            Format: "0" or "0-3" or "0,2,4"
+                          pattern: ^[0-9]+([-,][0-9]+)*$
+                          type: string
+                        vcpu:
+                          description: VCPU is the virtual CPU number
+                          format: int32
+                          maximum: 127
+                          minimum: 0
+                          type: integer
+                      required:
+                      - cpuSet
+                      - vcpu
+                      type: object
+                    maxItems: 128
+                    type: array
+                type: object
               diskDefaults:
                 description: DiskDefaults provides default disk settings
                 properties:
@@ -132,6 +233,221 @@ spec:
                   quantities
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
+              numaTopology:
+                description: NUMATopology defines NUMA cells for multi-socket configurations
+                properties:
+                  cells:
+                    description: Cells defines the NUMA cells (nodes)
+                    items:
+                      description: NUMACell defines a single NUMA node
+                      properties:
+                        cpus:
+                          description: |-
+                            CPUs specifies the vCPUs assigned to this NUMA cell
+                            Format: "0-15" or "0,2,4,6"
+                          pattern: ^[0-9]+([-,][0-9]+)*$
+                          type: string
+                        distances:
+                          description: Distances defines distances to other NUMA nodes
+                          items:
+                            description: NUMADistance defines the distance between
+                              NUMA nodes
+                            properties:
+                              sibling:
+                                description: Sibling is the target NUMA cell ID
+                                format: int32
+                                maximum: 7
+                                minimum: 0
+                                type: integer
+                              value:
+                                description: Value is the distance value (10 = local,
+                                  higher = remote)
+                                format: int32
+                                maximum: 255
+                                minimum: 10
+                                type: integer
+                            required:
+                            - sibling
+                            - value
+                            type: object
+                          type: array
+                        id:
+                          description: ID is the NUMA cell identifier (0-7)
+                          format: int32
+                          maximum: 7
+                          minimum: 0
+                          type: integer
+                        memory:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: Memory specifies the memory allocated to this
+                            NUMA cell
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                      required:
+                      - cpus
+                      - id
+                      - memory
+                      type: object
+                    maxItems: 8
+                    type: array
+                type: object
+              pcieTopology:
+                description: PCIeTopology defines PCIe controller topology for device
+                  passthrough
+                properties:
+                  expanderBuses:
+                    description: ExpanderBuses defines PCIe expander buses for NUMA-aware
+                      topology
+                    items:
+                      description: PCIeExpanderBus defines a PCIe expander bus for
+                        NUMA-aware topology
+                      properties:
+                        bus:
+                          description: Bus is the bus number for this expander (e.g.,
+                            128, 192)
+                          format: int32
+                          maximum: 255
+                          minimum: 1
+                          type: integer
+                        id:
+                          description: ID is the reference name for this expander
+                            bus
+                          maxLength: 63
+                          pattern: ^[a-z][a-z0-9-]*$
+                          type: string
+                        numaNode:
+                          description: NUMANode is the NUMA node associated with this
+                            expander bus
+                          format: int32
+                          maximum: 7
+                          minimum: 0
+                          type: integer
+                      required:
+                      - bus
+                      - id
+                      - numaNode
+                      type: object
+                    maxItems: 8
+                    type: array
+                  machineType:
+                    default: pc
+                    description: |-
+                      MachineType specifies the VM machine type (pc, q35)
+                      q35 is required for advanced PCIe features
+                    enum:
+                    - pc
+                    - q35
+                    type: string
+                  rootPorts:
+                    description: RootPorts defines PCIe root ports for device attachment
+                    items:
+                      description: PCIeRootPort defines a PCIe root port for device
+                        attachment
+                      properties:
+                        bus:
+                          description: Bus is the parent bus ID (expander bus ID or
+                            "pcie.0" for root)
+                          type: string
+                        chassis:
+                          description: Chassis is the chassis number for hotplug support
+                          format: int32
+                          type: integer
+                        id:
+                          description: ID is the reference name for this root port
+                          maxLength: 63
+                          pattern: ^[a-z][a-z0-9-]*$
+                          type: string
+                        multifunction:
+                          description: Multifunction enables multifunction device
+                            support
+                          type: boolean
+                        slot:
+                          description: Slot is the slot number on the parent bus
+                          format: int32
+                          maximum: 31
+                          minimum: 0
+                          type: integer
+                      required:
+                      - bus
+                      - id
+                      - slot
+                      type: object
+                    maxItems: 32
+                    type: array
+                  switches:
+                    description: Switches defines PCIe switches for complex topologies
+                    items:
+                      description: PCIeSwitch defines a PCIe switch for complex topologies
+                      properties:
+                        downstreamPorts:
+                          description: DownstreamPorts defines the downstream port
+                            configurations
+                          items:
+                            description: PCIeSwitchPort defines a PCIe switch port
+                            properties:
+                              bus:
+                                description: Bus is the parent bus ID (root port or
+                                  upstream port)
+                                type: string
+                              function:
+                                description: Function is the function number (for
+                                  multifunction devices)
+                                format: int32
+                                maximum: 7
+                                minimum: 0
+                                type: integer
+                              slot:
+                                description: Slot is the slot number
+                                format: int32
+                                maximum: 31
+                                minimum: 0
+                                type: integer
+                            required:
+                            - bus
+                            - slot
+                            type: object
+                          maxItems: 32
+                          minItems: 1
+                          type: array
+                        id:
+                          description: ID is the reference name for this switch
+                          maxLength: 63
+                          pattern: ^[a-z][a-z0-9-]*$
+                          type: string
+                        upstreamPort:
+                          description: UpstreamPort defines the upstream port configuration
+                          properties:
+                            bus:
+                              description: Bus is the parent bus ID (root port or
+                                upstream port)
+                              type: string
+                            function:
+                              description: Function is the function number (for multifunction
+                                devices)
+                              format: int32
+                              maximum: 7
+                              minimum: 0
+                              type: integer
+                            slot:
+                              description: Slot is the slot number
+                              format: int32
+                              maximum: 31
+                              minimum: 0
+                              type: integer
+                          required:
+                          - bus
+                          - slot
+                          type: object
+                      required:
+                      - downstreamPorts
+                      - id
+                      - upstreamPort
+                      type: object
+                    maxItems: 8
+                    type: array
+                type: object
               performanceProfile:
                 description: PerformanceProfile defines performance-related settings
                 properties:

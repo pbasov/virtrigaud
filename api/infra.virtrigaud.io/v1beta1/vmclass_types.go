@@ -62,6 +62,22 @@ type VMClassSpec struct {
 	// SecurityProfile defines security-related settings
 	// +optional
 	SecurityProfile *SecurityProfile `json:"securityProfile,omitempty"`
+
+	// CPUTopology defines explicit CPU topology (sockets, dies, cores, threads)
+	// +optional
+	CPUTopology *CPUTopology `json:"cpuTopology,omitempty"`
+
+	// NUMATopology defines NUMA cells for multi-socket configurations
+	// +optional
+	NUMATopology *NUMATopology `json:"numaTopology,omitempty"`
+
+	// CPUTune defines vCPU pinning and emulator thread placement
+	// +optional
+	CPUTune *CPUTune `json:"cpuTune,omitempty"`
+
+	// PCIeTopology defines PCIe controller topology for device passthrough
+	// +optional
+	PCIeTopology *PCIeTopology `json:"pcieTopology,omitempty"`
 }
 
 // FirmwareType represents the firmware type for VMs
@@ -198,6 +214,228 @@ type EncryptionPolicy struct {
 	// +optional
 	// +kubebuilder:default=false
 	RequireEncryption bool `json:"requireEncryption,omitempty"`
+}
+
+// CPUTopology defines explicit CPU topology for the VM
+type CPUTopology struct {
+	// Sockets specifies the number of CPU sockets
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16
+	Sockets *int32 `json:"sockets,omitempty"`
+
+	// Dies specifies the number of dies per socket
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4
+	Dies *int32 `json:"dies,omitempty"`
+
+	// Cores specifies the number of cores per die
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=128
+	Cores *int32 `json:"cores,omitempty"`
+
+	// Threads specifies the number of threads per core (hyperthreading)
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2
+	Threads *int32 `json:"threads,omitempty"`
+}
+
+// NUMATopology defines NUMA cells for the VM
+type NUMATopology struct {
+	// Cells defines the NUMA cells (nodes)
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	Cells []NUMACell `json:"cells,omitempty"`
+}
+
+// NUMACell defines a single NUMA node
+type NUMACell struct {
+	// ID is the NUMA cell identifier (0-7)
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=7
+	ID int32 `json:"id"`
+
+	// CPUs specifies the vCPUs assigned to this NUMA cell
+	// Format: "0-15" or "0,2,4,6"
+	// +kubebuilder:validation:Pattern=`^[0-9]+([-,][0-9]+)*$`
+	CPUs string `json:"cpus"`
+
+	// Memory specifies the memory allocated to this NUMA cell
+	Memory resource.Quantity `json:"memory"`
+
+	// Distances defines distances to other NUMA nodes
+	// +optional
+	Distances []NUMADistance `json:"distances,omitempty"`
+}
+
+// NUMADistance defines the distance between NUMA nodes
+type NUMADistance struct {
+	// Sibling is the target NUMA cell ID
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=7
+	Sibling int32 `json:"sibling"`
+
+	// Value is the distance value (10 = local, higher = remote)
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=255
+	Value int32 `json:"value"`
+}
+
+// CPUTune defines vCPU pinning and tuning configuration
+type CPUTune struct {
+	// AutoPin auto-generates vCPU pins from NUMA topology
+	// When true, vCPUs in each NUMA cell are pinned to matching host CPUs
+	// +optional
+	AutoPin bool `json:"autoPin,omitempty"`
+
+	// HostNUMANodes maps VM NUMA cells to host NUMA nodes (for AutoPin)
+	// Format: map[vmCellID]hostNodeID, e.g., {"0": 0, "1": 1}
+	// +optional
+	HostNUMANodes map[string]int32 `json:"hostNUMANodes,omitempty"`
+
+	// VCPUPins specifies explicit vCPU to host CPU pinning
+	// Takes precedence over AutoPin if both are specified
+	// +optional
+	// +kubebuilder:validation:MaxItems=128
+	VCPUPins []VCPUPin `json:"vcpuPins,omitempty"`
+
+	// EmulatorPin pins emulator threads to specific host CPUs
+	// Format: "32-35" or "32,33,34,35"
+	// +optional
+	EmulatorPin string `json:"emulatorPin,omitempty"`
+
+	// IOThreadPins pins I/O threads to specific host CPUs
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	IOThreadPins []IOThreadPin `json:"ioThreadPins,omitempty"`
+}
+
+// VCPUPin defines the pinning of a single vCPU to host CPUs
+type VCPUPin struct {
+	// VCPU is the virtual CPU number
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=127
+	VCPU int32 `json:"vcpu"`
+
+	// CPUSet specifies the host CPUs this vCPU can run on
+	// Format: "0" or "0-3" or "0,2,4"
+	// +kubebuilder:validation:Pattern=`^[0-9]+([-,][0-9]+)*$`
+	CPUSet string `json:"cpuSet"`
+}
+
+// IOThreadPin defines the pinning of an I/O thread to host CPUs
+type IOThreadPin struct {
+	// IOThread is the I/O thread number (1-based)
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16
+	IOThread int32 `json:"iothread"`
+
+	// CPUSet specifies the host CPUs this I/O thread can run on
+	// +kubebuilder:validation:Pattern=`^[0-9]+([-,][0-9]+)*$`
+	CPUSet string `json:"cpuSet"`
+}
+
+// PCIeTopology defines PCIe controller topology for device passthrough
+type PCIeTopology struct {
+	// MachineType specifies the VM machine type (pc, q35)
+	// q35 is required for advanced PCIe features
+	// +optional
+	// +kubebuilder:default="pc"
+	// +kubebuilder:validation:Enum=pc;q35
+	MachineType string `json:"machineType,omitempty"`
+
+	// ExpanderBuses defines PCIe expander buses for NUMA-aware topology
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	ExpanderBuses []PCIeExpanderBus `json:"expanderBuses,omitempty"`
+
+	// RootPorts defines PCIe root ports for device attachment
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	RootPorts []PCIeRootPort `json:"rootPorts,omitempty"`
+
+	// Switches defines PCIe switches for complex topologies
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	Switches []PCIeSwitch `json:"switches,omitempty"`
+}
+
+// PCIeExpanderBus defines a PCIe expander bus for NUMA-aware topology
+type PCIeExpanderBus struct {
+	// ID is the reference name for this expander bus
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
+	ID string `json:"id"`
+
+	// Bus is the bus number for this expander (e.g., 128, 192)
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=255
+	Bus int32 `json:"bus"`
+
+	// NUMANode is the NUMA node associated with this expander bus
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=7
+	NUMANode int32 `json:"numaNode"`
+}
+
+// PCIeRootPort defines a PCIe root port for device attachment
+type PCIeRootPort struct {
+	// ID is the reference name for this root port
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
+	ID string `json:"id"`
+
+	// Bus is the parent bus ID (expander bus ID or "pcie.0" for root)
+	Bus string `json:"bus"`
+
+	// Slot is the slot number on the parent bus
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=31
+	Slot int32 `json:"slot"`
+
+	// Chassis is the chassis number for hotplug support
+	// +optional
+	Chassis *int32 `json:"chassis,omitempty"`
+
+	// Multifunction enables multifunction device support
+	// +optional
+	Multifunction bool `json:"multifunction,omitempty"`
+}
+
+// PCIeSwitch defines a PCIe switch for complex topologies
+type PCIeSwitch struct {
+	// ID is the reference name for this switch
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
+	ID string `json:"id"`
+
+	// UpstreamPort defines the upstream port configuration
+	UpstreamPort PCIeSwitchPort `json:"upstreamPort"`
+
+	// DownstreamPorts defines the downstream port configurations
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	DownstreamPorts []PCIeSwitchPort `json:"downstreamPorts"`
+}
+
+// PCIeSwitchPort defines a PCIe switch port
+type PCIeSwitchPort struct {
+	// Bus is the parent bus ID (root port or upstream port)
+	Bus string `json:"bus"`
+
+	// Slot is the slot number
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=31
+	Slot int32 `json:"slot"`
+
+	// Function is the function number (for multifunction devices)
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=7
+	Function *int32 `json:"function,omitempty"`
 }
 
 // DiskDefaults provides default disk settings

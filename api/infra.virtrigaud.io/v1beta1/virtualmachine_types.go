@@ -89,6 +89,11 @@ type VirtualMachineSpec struct {
 	// Lifecycle defines VM lifecycle configuration
 	// +optional
 	Lifecycle *VirtualMachineLifecycle `json:"lifecycle,omitempty"`
+
+	// PCIPassthrough specifies PCI devices to passthrough to the VM
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	PCIPassthrough []PCIPassthroughDevice `json:"pciPassthrough,omitempty"`
 }
 
 // PowerState represents the desired power state of a VM
@@ -508,6 +513,82 @@ type Placement struct {
 	// ResourcePool specifies the target resource pool
 	// +optional
 	ResourcePool string `json:"resourcePool,omitempty"`
+}
+
+// PCIPassthroughDevice defines a PCI device to passthrough to the VM
+type PCIPassthroughDevice struct {
+	// Name is a unique identifier for this passthrough device
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+
+	// Source specifies the host PCI device to passthrough
+	Source PCIDeviceSource `json:"source"`
+
+	// Placement specifies where to attach this device in the VM
+	// +optional
+	Placement *PCIDevicePlacement `json:"placement,omitempty"`
+
+	// Driver specifies the driver to use for passthrough
+	// +optional
+	// +kubebuilder:default="vfio"
+	// +kubebuilder:validation:Enum=vfio;kvm
+	Driver string `json:"driver,omitempty"`
+
+	// ROM configures device ROM handling
+	// +optional
+	ROM *PCIDeviceROM `json:"rom,omitempty"`
+}
+
+// PCIDeviceSource specifies the host PCI device address
+type PCIDeviceSource struct {
+	// Domain is the PCI domain (usually "0x0000")
+	// +optional
+	// +kubebuilder:default="0x0000"
+	// +kubebuilder:validation:Pattern=`^0x[0-9a-fA-F]{4}$`
+	Domain string `json:"domain,omitempty"`
+
+	// Bus is the PCI bus number (e.g., "0x3b")
+	// +kubebuilder:validation:Pattern=`^0x[0-9a-fA-F]{2}$`
+	Bus string `json:"bus"`
+
+	// Slot is the PCI slot number (e.g., "0x00")
+	// +kubebuilder:validation:Pattern=`^0x[0-9a-fA-F]{2}$`
+	Slot string `json:"slot"`
+
+	// Function is the PCI function number (e.g., "0x0")
+	// +kubebuilder:validation:Pattern=`^0x[0-9a-fA-F]$`
+	Function string `json:"function"`
+}
+
+// PCIDevicePlacement specifies where to attach a PCI device in the VM
+type PCIDevicePlacement struct {
+	// Bus is the target bus ID in the VM (PCIe port ID from PCIeTopology)
+	Bus string `json:"bus"`
+
+	// Slot is the slot number on the target bus
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=31
+	Slot *int32 `json:"slot,omitempty"`
+
+	// Function is the function number (for multifunction devices)
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=7
+	Function *int32 `json:"function,omitempty"`
+}
+
+// PCIDeviceROM configures PCI device ROM handling
+type PCIDeviceROM struct {
+	// Enabled controls whether the device ROM is exposed
+	// +optional
+	// +kubebuilder:default=true
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// File specifies a custom ROM file path
+	// +optional
+	File string `json:"file,omitempty"`
 }
 
 // VM condition types

@@ -36,6 +36,14 @@ type VMClass struct {
 	SecurityProfile *SecurityProfile
 	// ResourceLimits defines resource limits and reservations
 	ResourceLimits *ResourceLimits
+	// CPUTopology defines explicit CPU topology
+	CPUTopology *CPUTopology
+	// NUMATopology defines NUMA cells
+	NUMATopology *NUMATopology
+	// CPUTune defines vCPU pinning configuration
+	CPUTune *CPUTune
+	// PCIeTopology defines PCIe controller topology
+	PCIeTopology *PCIeTopology
 }
 
 // VMImage defines the base template/image (provider-agnostic)
@@ -326,4 +334,172 @@ type ResourceLimits struct {
 	MemoryReservationMiB *int32
 	// CPUShares defines the relative CPU priority (higher = more priority)
 	CPUShares *int32
+}
+
+// CPUTopology defines explicit CPU topology for the VM
+type CPUTopology struct {
+	// Sockets specifies the number of CPU sockets
+	Sockets *int32
+	// Dies specifies the number of dies per socket
+	Dies *int32
+	// Cores specifies the number of cores per die
+	Cores *int32
+	// Threads specifies the number of threads per core
+	Threads *int32
+}
+
+// NUMATopology defines NUMA cells for the VM
+type NUMATopology struct {
+	// Cells defines the NUMA cells (nodes)
+	Cells []NUMACell
+}
+
+// NUMACell defines a single NUMA node
+type NUMACell struct {
+	// ID is the NUMA cell identifier
+	ID int32
+	// CPUs specifies the vCPUs assigned to this NUMA cell (e.g., "0-15")
+	CPUs string
+	// MemoryMiB specifies the memory allocated to this NUMA cell in MiB
+	MemoryMiB int64
+	// Distances defines distances to other NUMA nodes
+	Distances []NUMADistance
+}
+
+// NUMADistance defines the distance between NUMA nodes
+type NUMADistance struct {
+	// Sibling is the target NUMA cell ID
+	Sibling int32
+	// Value is the distance value (10 = local, higher = remote)
+	Value int32
+}
+
+// CPUTune defines vCPU pinning and tuning configuration
+type CPUTune struct {
+	// AutoPin auto-generates vCPU pins from NUMA topology
+	AutoPin bool
+	// HostNUMANodes maps VM NUMA cells to host NUMA nodes
+	HostNUMANodes map[string]int32
+	// VCPUPins specifies explicit vCPU to host CPU pinning
+	VCPUPins []VCPUPin
+	// EmulatorPin pins emulator threads to specific host CPUs
+	EmulatorPin string
+	// IOThreadPins pins I/O threads to specific host CPUs
+	IOThreadPins []IOThreadPin
+}
+
+// VCPUPin defines the pinning of a single vCPU to host CPUs
+type VCPUPin struct {
+	// VCPU is the virtual CPU number
+	VCPU int32
+	// CPUSet specifies the host CPUs this vCPU can run on
+	CPUSet string
+}
+
+// IOThreadPin defines the pinning of an I/O thread to host CPUs
+type IOThreadPin struct {
+	// IOThread is the I/O thread number (1-based)
+	IOThread int32
+	// CPUSet specifies the host CPUs this I/O thread can run on
+	CPUSet string
+}
+
+// PCIeTopology defines PCIe controller topology for device passthrough
+type PCIeTopology struct {
+	// MachineType specifies the VM machine type (pc, q35)
+	MachineType string
+	// ExpanderBuses defines PCIe expander buses for NUMA-aware topology
+	ExpanderBuses []PCIeExpanderBus
+	// RootPorts defines PCIe root ports for device attachment
+	RootPorts []PCIeRootPort
+	// Switches defines PCIe switches for complex topologies
+	Switches []PCIeSwitch
+}
+
+// PCIeExpanderBus defines a PCIe expander bus for NUMA-aware topology
+type PCIeExpanderBus struct {
+	// ID is the reference name for this expander bus
+	ID string
+	// Bus is the bus number for this expander
+	Bus int32
+	// NUMANode is the NUMA node associated with this expander bus
+	NUMANode int32
+}
+
+// PCIeRootPort defines a PCIe root port for device attachment
+type PCIeRootPort struct {
+	// ID is the reference name for this root port
+	ID string
+	// Bus is the parent bus ID
+	Bus string
+	// Slot is the slot number on the parent bus
+	Slot int32
+	// Chassis is the chassis number for hotplug support
+	Chassis *int32
+	// Multifunction enables multifunction device support
+	Multifunction bool
+}
+
+// PCIeSwitch defines a PCIe switch for complex topologies
+type PCIeSwitch struct {
+	// ID is the reference name for this switch
+	ID string
+	// UpstreamPort defines the upstream port configuration
+	UpstreamPort PCIeSwitchPort
+	// DownstreamPorts defines the downstream port configurations
+	DownstreamPorts []PCIeSwitchPort
+}
+
+// PCIeSwitchPort defines a PCIe switch port
+type PCIeSwitchPort struct {
+	// Bus is the parent bus ID
+	Bus string
+	// Slot is the slot number
+	Slot int32
+	// Function is the function number
+	Function *int32
+}
+
+// PCIPassthroughDevice defines a PCI device to passthrough to the VM
+type PCIPassthroughDevice struct {
+	// Name is a unique identifier for this passthrough device
+	Name string
+	// Source specifies the host PCI device to passthrough
+	Source PCIDeviceSource
+	// Placement specifies where to attach this device in the VM
+	Placement *PCIDevicePlacement
+	// Driver specifies the driver to use for passthrough
+	Driver string
+	// ROM configures device ROM handling
+	ROM *PCIDeviceROM
+}
+
+// PCIDeviceSource specifies the host PCI device address
+type PCIDeviceSource struct {
+	// Domain is the PCI domain (usually "0x0000")
+	Domain string
+	// Bus is the PCI bus number
+	Bus string
+	// Slot is the PCI slot number
+	Slot string
+	// Function is the PCI function number
+	Function string
+}
+
+// PCIDevicePlacement specifies where to attach a PCI device in the VM
+type PCIDevicePlacement struct {
+	// Bus is the target bus ID in the VM
+	Bus string
+	// Slot is the slot number on the target bus
+	Slot *int32
+	// Function is the function number
+	Function *int32
+}
+
+// PCIDeviceROM configures PCI device ROM handling
+type PCIDeviceROM struct {
+	// Enabled controls whether the device ROM is exposed
+	Enabled *bool
+	// File specifies a custom ROM file path
+	File string
 }
